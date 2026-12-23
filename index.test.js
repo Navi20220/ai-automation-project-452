@@ -1,47 +1,38 @@
-import { createServer } from 'node:http';
+import { URL } from 'node:url';
+import { parseBooking } from './src/booking.js';
 import process from 'node:process';
 import console from 'node:console';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import test, { before, after, beforeEach } from 'node:test';
+import { afterEach, beforeEach, test, vi } from 'vitest';
 import { handler } from './index.js';
 import consultants from './consultants.json' with { type: 'json' };
 import { selectConsultant } from './src/selectConsultant.js';
 import { consultationEnd, validateTime } from './src/time.js';
 
-// Never use a developer's real calendar when tests run.
 const calls = [];
 let status;
-const server = createServer(async (req, res) => {
-  let body = '';
-  req.setEncoding('utf8');
-  for await (const chunk of req) body += chunk;
-  calls.push({ method: req.method, url: req.url, headers: req.headers, body });
-  if (status === 0) return req.socket.destroy();
-  res.writeHead(status).end();
-});
-
-const keys = ['CALDAV_URL', 'CALDAV_USER', 'CALDAV_PASSWORD'];
-const original = keys.map((key) => process.env[key]);
-before(() => new Promise((resolve, reject) => {
-  server.once('error', reject);
-  server.listen(0, '127.0.0.1', resolve);
-}));
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-11-04T06:00:00Z'));
+  vi.stubEnv('CALDAV_URL', 'https://calendar.example.com/calendar/');
+  vi.stubEnv('CALDAV_USER', 'school@example.com');
+  vi.stubEnv('CALDAV_PASSWORD', 'test-only');
   calls.length = 0;
   status = 201;
-  process.env.CALDAV_URL = `http://127.0.0.1:${server.address().port}/calendar/`;
-  process.env.CALDAV_USER = 'school@example.com';
-  process.env.CALDAV_PASSWORD = 'test-only';
+  vi.stubGlobal('fetch', async (url, { method, headers, body }) => {
+    calls.push({ method, url: new URL(url).pathname, headers, body });
+    if (status === 0) throw new TypeError('Connection failed');
+    return { status, ok: status >= 200 && status < 300 };
+  });
 });
 
-after(() => {
-  server.close();
-  keys.forEach((key, i) => {
-    if (original[i] === undefined) delete process.env[key];
-    else process.env[key] = original[i];
-  });
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
 });
 
 const booking = {
@@ -50,6 +41,26 @@ const booking = {
   topic: 'frontend',
   time: '2030-11-05T12:00:00+03:00',
 };
+
+test('parses JSON and base64 into the same trimmed booking', () => {
+  const json = JSON.stringify({ ...booking, name: '  Мария Иванова  ' });
+  const expected = { booking, errors: [] };
+  assert.deepEqual(parseBooking({ body: json }), expected);
+  const body = Buffer.from(json).toString('base64');
+  assert.deepEqual(parseBooking({ body, isBase64Encoded: true }), expected);
+});
+
+test('reports malformed JSON and missing fields', () => {
+  assert.match(parseBooking({ body: '{' }).errors[0], /^body:/);
+  assert.equal(parseBooking({}).errors.length, 4);
+});
+
+test('rejects weekends and starts outside working hours', () => {
+  const now = new Date('2030-11-04T09:00:00Z');
+  for (const time of ['05T09:59', '05T18:30', '09T12:00', '10T12:00']) {
+    assert.match(validateTime(new Date('2030-11-' + time + ':00+03:00'), now), /^time:/);
+  }
+});
 
 const request = async (event, status) => {
   const response = await handler({ httpMethod: 'POST', ...event });
@@ -176,9 +187,9 @@ test('PUT creates a unique UTC event with both attendees and the organizer', asy
   await request({ body }, 201);
   const first = calls[0];
   assert.equal(first.method, 'PUT');
-  assert.equal(first.headers.authorization, 'Basic ' + Buffer.from('school@example.com:test-only').toString('base64'));
-  assert.equal(first.headers['content-type'], 'text/calendar; charset=utf-8');
-  assert.equal(first.headers['if-none-match'], '*');
+  assert.equal(first.headers.Authorization, 'Basic ' + Buffer.from('school@example.com:test-only').toString('base64'));
+  assert.equal(first.headers['Content-Type'], 'text/calendar; charset=utf-8');
+  assert.equal(first.headers['If-None-Match'], '*');
   const uid = first.url.match(/^\/calendar\/([\w-]+)\.ics$/)[1];
   const lines = first.body.split('\r\n');
   assert.ok(lines.includes('UID:' + uid));
@@ -199,7 +210,7 @@ test('PUT creates a unique UTC event with both attendees and the organizer', asy
   assert.match(calls[1].url, /^\/other\//);
   assert.ok(!calls[1].url.includes(uid));
   assert.ok(calls[1].body.includes('ORGANIZER:mailto:other@example.com'));
-  assert.equal(calls[1].headers.authorization, 'Basic ' + Buffer.from('other@example.com:changed').toString('base64'));
+  assert.equal(calls[1].headers.Authorization, 'Basic ' + Buffer.from('other@example.com:changed').toString('base64'));
 });
 
 test('a name cannot inject additional calendar participants', async () => {
@@ -214,12 +225,12 @@ test('invalid bookings do not contact CalDAV', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('calendar errors and disconnects produce a generic 502 and a log', async (t) => {
-  const log = t.mock.method(console, 'error', () => {});
+test('calendar errors and disconnects produce a generic 502 and a log', async () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   for (const code of [401, 500, 0]) {
     status = code;
     const result = await request({ body: JSON.stringify(booking) }, 502);
     assert.doesNotMatch(JSON.stringify(result), /test-only|401|500|school@example/);
   }
-  assert.equal(log.mock.callCount(), 3);
+  assert.equal(log.mock.calls.length, 3);
 });
