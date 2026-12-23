@@ -11,10 +11,10 @@ test:
 
 archive:
 ifeq ($(OS),Windows_NT)
-	tar.exe -a -cf function.zip index.js package.json package-lock.json
+	tar.exe -a -cf function.zip index.js src package.json package-lock.json
 else
 	rm -f function.zip
-	zip -r function.zip index.js package.json package-lock.json
+	zip -r function.zip index.js src package.json package-lock.json
 endif
 
 deploy: archive
