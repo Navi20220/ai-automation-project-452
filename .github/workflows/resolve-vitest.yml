@@ -14,5 +14,11 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - run: npm install --save-dev vitest@4 --package-lock-only --ignore-scripts --no-audit
-      - run: gzip -c package-lock.json | base64 -w 0 | sed 's/^/LOCKDATA:/'
+      - run: |
+          mkdir -p "$RUNNER_TEMP/pkg"
+          cp package.json "$RUNNER_TEMP/pkg"
+          cd "$RUNNER_TEMP/pkg"
+          npm pkg set 'devDependencies.vitest=^4.0.0'
+          npx --yes npm@11.6.2 install --package-lock-only --ignore-scripts --no-audit
+          npm ci --no-audit
+          gzip -c package-lock.json | base64 -w 2000 | sed 's/^/LOCKDATA:/'
