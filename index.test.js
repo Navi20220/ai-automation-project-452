@@ -1,10 +1,48 @@
+import { createServer } from 'node:http';
+import process from 'node:process';
+import console from 'node:console';
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import test from 'node:test';
+import test, { before, after, beforeEach } from 'node:test';
 import { handler } from './index.js';
 import consultants from './consultants.json' with { type: 'json' };
 import { selectConsultant } from './src/selectConsultant.js';
 import { consultationEnd, validateTime } from './src/time.js';
+
+// Never use a developer's real calendar when tests run.
+const calls = [];
+let status;
+const server = createServer(async (req, res) => {
+  let body = '';
+  req.setEncoding('utf8');
+  for await (const chunk of req) body += chunk;
+  calls.push({ method: req.method, url: req.url, headers: req.headers, body });
+  if (status === 0) return req.socket.destroy();
+  res.writeHead(status).end();
+});
+
+const keys = ['CALDAV_URL', 'CALDAV_USER', 'CALDAV_PASSWORD'];
+const original = keys.map((key) => process.env[key]);
+before(() => new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(0, '127.0.0.1', resolve);
+}));
+
+beforeEach(() => {
+  calls.length = 0;
+  status = 201;
+  process.env.CALDAV_URL = `http://127.0.0.1:${server.address().port}/calendar/`;
+  process.env.CALDAV_USER = 'school@example.com';
+  process.env.CALDAV_PASSWORD = 'test-only';
+});
+
+after(() => {
+  server.close();
+  keys.forEach((key, i) => {
+    if (original[i] === undefined) delete process.env[key];
+    else process.env[key] = original[i];
+  });
+});
 
 const booking = {
   name: 'Мария Иванова',
@@ -131,4 +169,57 @@ test('rejects early, late, weekend and past bookings with 422', async () => {
     const { errors } = await request({ body }, 422);
     assert.match(errors[0], /^time:/);
   }
+});
+
+test('PUT creates a unique UTC event with both attendees and the organizer', async () => {
+  const body = JSON.stringify({ ...booking, topic: 'testing' });
+  await request({ body }, 201);
+  const first = calls[0];
+  assert.equal(first.method, 'PUT');
+  assert.equal(first.headers.authorization, 'Basic ' + Buffer.from('school@example.com:test-only').toString('base64'));
+  assert.equal(first.headers['content-type'], 'text/calendar; charset=utf-8');
+  assert.equal(first.headers['if-none-match'], '*');
+  const uid = first.url.match(/^\/calendar\/([\w-]+)\.ics$/)[1];
+  const lines = first.body.split('\r\n');
+  assert.ok(lines.includes('UID:' + uid));
+  assert.ok(lines.some((line) => /^DTSTAMP:\d{8}T\d{6}Z$/.test(line)));
+  assert.ok(lines.includes('DTSTART:20301105T090000Z'));
+  assert.ok(lines.includes('DTEND:20301105T100000Z'));
+  assert.ok(lines.includes('SUMMARY:Консультация: Мария Иванова'));
+  assert.ok(lines.includes('ORGANIZER:mailto:school@example.com'));
+  assert.ok(lines.includes('ATTENDEE;CN=Мария Иванова:mailto:maria@example.com'));
+  assert.ok(lines.includes('ATTENDEE;CN=Ирина Ким:mailto:irina.kim@example.com'));
+  assert.ok(first.body.endsWith('END:VEVENT\r\nEND:VCALENDAR\r\n'));
+
+  process.env.CALDAV_URL = process.env.CALDAV_URL.replace('/calendar/', '/other');
+  process.env.CALDAV_USER = 'other@example.com';
+  process.env.CALDAV_PASSWORD = 'changed';
+  status = 204;
+  await request({ body }, 201);
+  assert.match(calls[1].url, /^\/other\//);
+  assert.ok(!calls[1].url.includes(uid));
+  assert.ok(calls[1].body.includes('ORGANIZER:mailto:other@example.com'));
+  assert.equal(calls[1].headers.authorization, 'Basic ' + Buffer.from('other@example.com:changed').toString('base64'));
+});
+
+test('a name cannot inject additional calendar participants', async () => {
+  const name = 'Test, Name\r\nATTENDEE:mailto:other@example.com';
+  await request({ body: JSON.stringify({ ...booking, name }) }, 201);
+  assert.equal(calls[0].body.match(/^ATTENDEE/gm).length, 2);
+});
+
+test('invalid bookings do not contact CalDAV', async () => {
+  await request({}, 400);
+  await request({ body: JSON.stringify({ ...booking, topic: 'astrology' }) }, 422);
+  assert.equal(calls.length, 0);
+});
+
+test('calendar errors and disconnects produce a generic 502 and a log', async (t) => {
+  const log = t.mock.method(console, 'error', () => {});
+  for (const code of [401, 500, 0]) {
+    status = code;
+    const result = await request({ body: JSON.stringify(booking) }, 502);
+    assert.doesNotMatch(JSON.stringify(result), /test-only|401|500|school@example/);
+  }
+  assert.equal(log.mock.callCount(), 3);
 });
