@@ -1,4 +1,6 @@
 import { parseBooking } from './src/booking.js';
+import consultants from './consultants.json' with { type: 'json' };
+import { selectConsultant } from './src/selectConsultant.js';
 
 const json = (statusCode, data, headers = {}) => ({
   statusCode,
@@ -12,5 +14,12 @@ export const handler = async (event) => {
   }
 
   const { booking, errors } = parseBooking(event);
-  return errors.length ? json(400, { errors }) : json(200, booking);
+  if (errors.length) return json(400, { errors });
+
+  const consultant = selectConsultant(consultants, booking.topic);
+  if (!consultant) {
+    return json(422, { errors: ['topic: нет консультанта по этой теме'] });
+  }
+
+  return json(200, { consultant: consultant.name });
 };

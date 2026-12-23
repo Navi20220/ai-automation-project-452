@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import test from 'node:test';
 import { handler } from './index.js';
+import consultants from './consultants.json' with { type: 'json' };
+import { selectConsultant } from './src/selectConsultant.js';
 
 const booking = {
   name: 'Мария Иванова',
@@ -25,15 +27,36 @@ test('rejects non-POST requests before parsing the body', async () => {
   }
 });
 
-test('accepts a JSON booking and returns only the four booking fields', async () => {
-  const body = JSON.stringify({ ...booking, extra: true });
-  assert.deepEqual(await request({ body }, 200), booking);
+test('selects only matching consultants at both ends of the random range', () => {
+  const first = { topics: ['other', 'test'] };
+  const last = { topics: ['test'] };
+  const list = [{ topics: ['testing'] }, first, { topics: [] }, last];
+  assert.equal(selectConsultant(list, 'test', () => 0), first);
+  assert.equal(selectConsultant(list, 'test', () => 0.999), last);
+  assert.equal(selectConsultant(list, 'unknown'), null);
+  assert.equal(selectConsultant([], 'test'), null);
+});
+
+test('returns a consultant who teaches backend', async () => {
+  const body = JSON.stringify({ ...booking, topic: 'backend' });
+  const result = await request({ body }, 200);
+  assert.ok(consultants.some(({ name, topics }) =>
+    name === result.consultant && topics.includes('backend')));
+});
+
+test('distinguishes an unknown topic from an empty topic', async () => {
+  for (const [topic, status] of [['astrology', 422], ['  ', 400]]) {
+    const body = JSON.stringify({ ...booking, topic });
+    const { errors } = await request({ body }, status);
+    assert.ok(errors[0].startsWith('topic:'));
+  }
 });
 
 test('decodes UTF-8 in base64 and accepts UTC', async () => {
-  const data = { ...booking, time: '2030-11-05T09:00:00.000Z' };
+  const data = { ...booking, topic: 'testing', time: '2030-11-05T09:00:00.000Z' };
   const body = Buffer.from(JSON.stringify(data)).toString('base64');
-  assert.deepEqual(await request({ body, isBase64Encoded: true }, 200), data);
+  const result = await request({ body, isBase64Encoded: true }, 200);
+  assert.equal(result.consultant, consultants.find((c) => c.topics.includes(data.topic)).name);
 });
 
 test('reports all invalid fields together', async () => {
