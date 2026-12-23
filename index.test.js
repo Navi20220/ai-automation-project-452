@@ -4,6 +4,7 @@ import test from 'node:test';
 import { handler } from './index.js';
 import consultants from './consultants.json' with { type: 'json' };
 import { selectConsultant } from './src/selectConsultant.js';
+import { consultationEnd, validateTime } from './src/time.js';
 
 const booking = {
   name: 'Мария Иванова',
@@ -17,7 +18,7 @@ const request = async (event, status) => {
   assert.equal(response.statusCode, status);
   assert.equal(response.headers['Content-Type'], 'application/json');
   const data = JSON.parse(response.body);
-  if (status !== 200) assert.ok(Array.isArray(data.errors) && data.errors.length);
+  if (status >= 400) assert.ok(Array.isArray(data.errors) && data.errors.length);
   return data;
 };
 
@@ -39,7 +40,7 @@ test('selects only matching consultants at both ends of the random range', () =>
 
 test('returns a consultant who teaches backend', async () => {
   const body = JSON.stringify({ ...booking, topic: 'backend' });
-  const result = await request({ body }, 200);
+  const result = await request({ body }, 201);
   assert.ok(consultants.some(({ name, topics }) =>
     name === result.consultant && topics.includes('backend')));
 });
@@ -55,7 +56,7 @@ test('distinguishes an unknown topic from an empty topic', async () => {
 test('decodes UTF-8 in base64 and accepts UTC', async () => {
   const data = { ...booking, topic: 'testing', time: '2030-11-05T09:00:00.000Z' };
   const body = Buffer.from(JSON.stringify(data)).toString('base64');
-  const result = await request({ body, isBase64Encoded: true }, 200);
+  const result = await request({ body, isBase64Encoded: true }, 201);
   assert.equal(result.consultant, consultants.find((c) => c.topics.includes(data.topic)).name);
 });
 
@@ -88,3 +89,46 @@ for (const [field, values] of Object.entries(invalid)) {
     }
   });
 }
+
+test('accepts both boundaries and arbitrary minutes in Moscow on weekdays', () => {
+  const now = new Date('2030-11-05T06:00:00Z');
+  for (const clock of ['10:00', '12:15', '18:00']) {
+    assert.equal(validateTime(new Date('2030-11-05T' + clock + ':00+03:00'), now), null);
+  }
+});
+
+test('uses the supplied current instant and keeps the original date unchanged', () => {
+  const start = new Date('2030-11-05T09:15:00Z');
+  assert.equal(validateTime(start, new Date('2030-11-05T09:14:59Z')), null);
+  assert.match(validateTime(start, new Date('2030-11-05T09:15:01Z')), /^time:/);
+  assert.equal(consultationEnd(start).toISOString(), '2030-11-05T10:15:00.000Z');
+  assert.equal(start.toISOString(), '2030-11-05T09:15:00.000Z');
+});
+
+test('returns the same UTC interval for equivalent time zones', async () => {
+  for (const time of ['2030-11-05T12:15:00+03:00', '2030-11-05T09:15:00Z',
+    '2030-11-05T04:15:00-05:00', '2030-11-04T23:15:00-10:00']) {
+    const body = JSON.stringify({ ...booking, topic: 'testing', time });
+    assert.deepEqual(await request({ body }, 201), {
+      consultant: consultants.find((person) => person.topics.includes('testing')).name,
+      start: '2030-11-05T09:15:00.000Z',
+      end: '2030-11-05T10:15:00.000Z',
+    });
+  }
+});
+
+test('rejects early, late, weekend and past bookings with 422', async () => {
+  for (const time of [
+    '2030-11-05T09:00:00+03:00',
+    '2030-11-05T06:59:59Z',
+    '2030-11-05T18:00:00.001+03:00',
+    '2030-11-05T18:30:00+03:00',
+    '2030-11-09T12:00:00+03:00',
+    '2030-11-10T09:00:00Z',
+    '2020-11-05T12:00:00+03:00',
+  ]) {
+    const body = JSON.stringify({ ...booking, time });
+    const { errors } = await request({ body }, 422);
+    assert.match(errors[0], /^time:/);
+  }
+});
