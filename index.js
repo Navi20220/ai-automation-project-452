@@ -6,15 +6,25 @@ import consultants from './consultants.json' with { type: 'json' };
 import { selectConsultant } from './src/selectConsultant.js';
 import { consultationEnd, validateTime } from './src/time.js';
 
-const json = (statusCode, data, headers = {}) => ({
-  statusCode,
-  headers: { 'Content-Type': 'application/json', ...headers },
-  body: JSON.stringify(data),
-});
-
 export const handler = async (event) => {
+  const methods = 'POST, OPTIONS';
+  const cors = {
+    'Access-Control-Allow-Origin': process.env.ALLOWED_ORIGIN,
+    'Access-Control-Allow-Methods': methods,
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+  if (event.httpMethod === 'OPTIONS') {
+    return { statusCode: 204, headers: cors, body: '' };
+  }
+
+  const json = (statusCode, data, headers = {}) => ({
+    statusCode,
+    headers: { ...cors, 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(data),
+  });
+
   if (event.httpMethod !== 'POST') {
-    return json(405, { errors: ['method: используйте POST'] }, { Allow: 'POST' });
+    return json(405, { errors: ['method: используйте POST'] }, { Allow: methods });
   }
 
   const { booking, errors } = parseBooking(event);

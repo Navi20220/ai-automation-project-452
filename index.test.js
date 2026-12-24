@@ -19,6 +19,7 @@ beforeEach(() => {
   vi.stubEnv('CALDAV_URL', 'https://calendar.example.com/calendar/');
   vi.stubEnv('CALDAV_USER', 'school@example.com');
   vi.stubEnv('CALDAV_PASSWORD', 'test-only');
+  vi.stubEnv('ALLOWED_ORIGIN', 'https://school.example');
   calls.length = 0;
   status = 201;
   vi.stubGlobal('fetch', async (url, { method, headers, body }) => {
@@ -65,14 +66,29 @@ test('rejects weekends and starts outside working hours', () => {
 const request = async (event, status) => {
   const response = await handler({ httpMethod: 'POST', ...event });
   assert.equal(response.statusCode, status);
+  assert.equal(response.headers['Access-Control-Allow-Origin'], process.env.ALLOWED_ORIGIN);
   assert.equal(response.headers['Content-Type'], 'application/json');
   const data = JSON.parse(response.body);
   if (status >= 400) assert.ok(Array.isArray(data.errors) && data.errors.length);
   return data;
 };
 
-test('rejects non-POST requests before parsing the body', async () => {
-  for (const httpMethod of ['GET', 'PUT', 'DELETE', 'OPTIONS']) {
+test('reads the allowed origin on each preflight and POST without contacting CalDAV', async () => {
+  for (const origin of ['https://school.example', 'https://another.example']) {
+    vi.stubEnv('ALLOWED_ORIGIN', origin);
+    const response = await handler({ httpMethod: 'OPTIONS', body: '{' });
+    assert.equal(response.statusCode, 204);
+    assert.equal(response.body, '');
+    assert.equal(response.headers['Access-Control-Allow-Origin'], origin);
+    assert.equal(response.headers['Access-Control-Allow-Methods'], 'POST, OPTIONS');
+    assert.equal(response.headers['Access-Control-Allow-Headers'], 'Content-Type');
+    await request({ body: '{}' }, 400);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('rejects unsupported requests before parsing the body', async () => {
+  for (const httpMethod of ['GET', 'PUT', 'DELETE']) {
     await request({ httpMethod, body: '{' }, 405);
   }
 });
